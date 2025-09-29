@@ -1,0 +1,142 @@
+from machine import Pin, ADC
+import utime
+
+# ================================
+# CONFIGURACIÓN
+# ================================
+ECG_PIN = 34          # Pin analógico ESP32
+LED_PIN = 2
+FS = 50               # Frecuencia de muestreo Hz
+WINDOW_SIZE = 10      # Tamaño de ventana para filtros
+ALPHA = 0.1           # Constante del filtro exponencial
+SAMPLE_DELAY_MS = int(1000 / FS)
+FILENAME = "ecg_data.txt"   # Archivo de salida
+
+# ================================
+# INICIALIZACIÓN
+# ================================
+adc = ADC(Pin(ECG_PIN))
+adc.atten(ADC.ATTN_11DB)     # Rango hasta ~3.6V
+adc.width(ADC.WIDTH_12BIT)   # Resolución 12 bits
+
+led = Pin(LED_PIN, Pin.OUT)
+led.value(0)
+
+# Buffers y variables globales
+buffer_ma = []
+buffer_med = []
+exp_filtered = 0
+
+# Archivo para guardar datos
+f = open(FILENAME, "w")
+
+# ================================
+# FUNCIONES DE FILTROS
+# ================================
+def moving_average(val):
+    if len(buffer_ma) >= WINDOW_SIZE:
+        buffer_ma.pop(0)
+    buffer_ma.append(val)
+    return sum(buffer_ma) // len(buffer_ma)
+
+def median_filter(val):
+    if len(buffer_med) >= WINDOW_SIZE:
+        buffer_med.pop(0)
+    buffer_med.append(val)
+    sorted_vals = sorted(buffer_med)
+    mid = len(sorted_vals) // 2
+    return sorted_vals[mid]
+
+def exponential_filter(val):
+    global exp_filtered
+    exp_filtered = ALPHA * val + (1 - ALPHA) * exp_filtered
+    return int(exp_filtered)
+
+# Diccionario de filtros disponibles
+filtros_disponibles = {
+    "promedio": moving_average,
+    "mediana": median_filter,
+    "exponencial": exponential_filter
+}
+
+# ================================
+# MENÚ DE FILTROS
+# ================================
+print("=== CONFIGURACIÓN DE FILTROS ===")
+print("1 - Paralelo (cada filtro independiente)")
+print("2 - Cascada (salida de uno entra al siguiente)")
+
+modo = input("Seleccione modo (1/2): ").strip()
+
+if modo == "1":
+    modo = "paralelo"
+    print("Elija filtros separados por coma (opciones: crudo,promedio,mediana,exponencial)")
+    seleccion = input(">> ").strip().lower().split(",")
+    filtros_activos = [f.strip() for f in seleccion if f.strip() in ["crudo","promedio","mediana","exponencial"]]
+
+elif modo == "2":
+    modo = "cascada"
+    print("Escriba el ORDEN de los filtros en cascada (ej: crudo,promedio,exponencial)")
+    seleccion = input(">> ").strip().lower().split(",")
+    filtros_activos = [f.strip() for f in seleccion if f.strip() in ["crudo","promedio","mediana","exponencial"]]
+
+else:
+    print("Opción inválida → se usará cascada con todos los filtros.")
+    modo = "cascada"
+    filtros_activos = ["crudo","promedio","mediana","exponencial"]
+
+print("Modo elegido:", modo)
+print("Filtros seleccionados:", filtros_activos)
+
+# Encabezado CSV
+f.write(",".join(filtros_activos) + "\n")
+
+print("Iniciando muestreo... (Ctrl+C para detener)")
+utime.sleep(2)
+
+# ================================
+# LOOP PRINCIPAL
+# ================================
+try:
+    while True:
+        start_time = utime.ticks_ms()
+        raw = adc.read()
+
+        if modo == "paralelo":
+            valores = []
+            for f_name in filtros_activos:
+                if f_name == "crudo":
+                    valores.append(str(raw))
+                elif f_name in filtros_disponibles:
+                    valores.append(str(filtros_disponibles[f_name](raw)))
+
+        elif modo == "cascada":
+            val = raw
+            valores = []
+            for f_name in filtros_activos:
+                if f_name == "crudo":
+                    valores.append(str(val))
+                elif f_name in filtros_disponibles:
+                    val = filtros_disponibles[f_name](val)
+                    valores.append(str(val))
+
+        line = ",".join(valores)
+        f.write(line + "\n")
+        print(line)
+
+        # Control de frecuencia de muestreo
+        processing_time = utime.ticks_diff(utime.ticks_ms(), start_time)
+        delay = SAMPLE_DELAY_MS - processing_time
+        if delay > 0:
+            utime.sleep_ms(delay)
+
+        # LED parpadeo
+        led.value(1)
+        utime.sleep_us(100)
+        led.value(0)
+
+except KeyboardInterrupt:
+    print("\nAdquisición detenida por el usuario.")
+    f.close()
+    led.value(0)
+    print("Archivo '{}' guardado correctamente.".format(FILENAME))
